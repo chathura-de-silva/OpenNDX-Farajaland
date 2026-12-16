@@ -41,7 +41,7 @@ OpenNDX Farajaland implements a **federated data exchange architecture** that en
                              │ (with citizen context)
                              ↓
 ┌─────────────────────────────────────────────────────────────────┐
-│                      API Gateway (APISIX)                       │
+│                 API Gateway (WSO2 API Platform)                 │
 │              Authentication, Rate Limiting, Routing             │
 │                         Port: 9081                              │
 └────────────────────────────┬────────────────────────────────────┘
@@ -114,26 +114,24 @@ Client → GraphQL Query (retry) → API Gateway → Data Response
 ### 2. Gateway Layer
 **Purpose**: Entry point for all client requests
 
-**Component**: Apache APISIX API Gateway
+**Component**: WSO2 API Platform gateway: `gateway-controller`, which loads the
+routes from `ndx/config/gateway/apis/`, and the `api-gateway` runtime (Envoy and
+a policy engine). See [SETUP.md](SETUP.md#api-gateway).
 
 **Responsibilities**:
-- **Request Routing**: Route requests to appropriate upstream services
-- **Authentication**: Validate OAuth2/JWT tokens
-- **Rate Limiting**: Prevent abuse and ensure fair usage
-- **Load Balancing**: Distribute traffic across service instances
-- **TLS Termination**: Handle HTTPS encryption
-- **Logging & Monitoring**: Track all API calls
+- **Request Routing**: Only the listed operations reach the Orchestration Engine,
+  ThunderID's token endpoint and the Consent Engine
+- **Authentication**: Validate JWT access tokens against FUDI's keys (signature,
+  issuer, audience, expiry and, for the exchange API, the `getdata` scope)
+- **Rate Limiting**: Per consumer app, per citizen, and overall on the token endpoint
+- **CORS**: The Consent Portal's origin only
+- **TLS Termination**: Optional HTTPS listener
+- **Logging**: One JSON access log line per request, without tokens
 
 **Ports**:
-- `9081`: HTTP/HTTPS traffic (client-facing)
-- `9180`: Admin API (internal management)
-
-**Security Features**:
-- OAuth2/OIDC integration with FUDI
-- API key validation
-- IP whitelisting/blacklisting
-- Request/response transformation
-- CORS handling
+- `9081`: HTTP traffic (client-facing)
+- `9443`: HTTPS traffic (client-facing), when enabled
+- `9180`: Management API (read-only, this machine only)
 
 ---
 
@@ -234,14 +232,13 @@ Request Context → Policy Engine → Evaluate Rules → Decision (PERMIT/DENY)
 
 The NDX is the core infrastructure layer providing orchestration, consent management, and policy enforcement.
 
-| Component                 | Technology    | Port      | Purpose                                              | Status     |
-|---------------------------|---------------|-----------|------------------------------------------------------|------------|
-| **Orchestration Engine**  | Go            | 4000      | GraphQL federation, query planning, data aggregation | Production |
-| **Consent Engine**        | Go            | 8081      | Citizen consent management, verification             | Production |
-| **Policy Decision Point** | Go            | 8082      | Access control policy evaluation (RBAC/ABAC)         | Production |
-| **API Gateway**           | Apache APISIX | 9081/9180 | Request routing, rate limiting, authentication       | Production |
-| **Database**              | PostgreSQL    | 5432      | Persistent storage for consent, policies, audit logs | Production |
-| **Service Registry**      | etcd          | 2379      | Service discovery, configuration management          | Production |
+| Component                 | Technology        | Port      | Purpose                                              | Status     |
+|---------------------------|-------------------|-----------|------------------------------------------------------|------------|
+| **Orchestration Engine**  | Go                | 4000      | GraphQL federation, query planning, data aggregation | Production |
+| **Consent Engine**        | Go                | 8081      | Citizen consent management, verification             | Production |
+| **Policy Decision Point** | Go                | 8082      | Access control policy evaluation (RBAC/ABAC)         | Production |
+| **API Gateway**           | WSO2 API Platform | 9081/9180 | Request routing, rate limiting, authentication       | Production |
+| **Database**              | PostgreSQL        | 5432      | Persistent storage for consent, policies, audit logs | Production |
 
 ### Supporting Infrastructure
 
@@ -588,7 +585,7 @@ type PersonInfo {
 **Comprehensive Configuration**:
 - `ndx/config/openndx/{pdp,ce,oe}.yaml` for backend settings
 - Environment variables for secrets
-- YAML configuration for APISIX
+- Route files (YAML) and a TOML configuration for the API gateway
 
 ---
 
@@ -607,8 +604,7 @@ type PersonInfo {
 **Scalability**:
 - Horizontal scaling for all stateless services
 - PostgreSQL replication for database
-- etcd clustering for service discovery
-- Load balancing via APISIX
+- Load balancing via the API gateway
 
 **Monitoring & Observability** *(planned)*:
 - Prometheus metrics collection
@@ -860,14 +856,64 @@ Layer 4: Data Source (authentication, authorization)
 **Setup**: `./init.sh` script
 - Starts Docker Compose with all services
 - Configures FUDI/ThunderID
-- Registers API Gateway routes
+- Waits for the API gateway, which loads its routes from files
 - Starts member services
 
-**Components**:
-- All services run on localhost
-- PostgreSQL for persistence
-- etcd for service discovery
-- APISIX for API gateway
+**Components and ports**: of the exchange's services, only the API gateway's
+ports are open to the network. The Consent Portal, ThunderID, the audit service
+and the gateway controller have ports on this machine only, and the rest have
+none. The diagram shows the default ports from `ndx/.env`.
+[Production Mapping](SETUP.md#production-mapping) lists what each port maps to
+in production, and [Routes](SETUP.md#routes) lists the gateway's routes.
+
+```mermaid
+flowchart TD
+    accDescr: A consumer app and the citizen's browser reach the exchange through the API gateway, whose ports are open on every network interface. The gateway sends POST /public/graphql to the Orchestration Engine, the consent API to the Consent Engine, and token requests to ThunderID. The browser also opens the Consent Portal and signs in at ThunderID. Their ports, the gateway controller's and the audit service's are open to this machine only. The Orchestration Engine, the Consent Engine, the Policy Decision Point and PostgreSQL have no host port. The Orchestration Engine calls the data providers, which run outside the stack.
+
+    subgraph callers["Callers"]
+        passport["Passport app<br/>(a consumer app)"]
+        browser["Citizen's browser"]
+    end
+
+    subgraph stack["Exchange: ndx/compose.yml"]
+        gateway["API gateway runtime<br/>on every interface:<br/>:9081 HTTP<br/>:9443 HTTPS<br/>(when enabled)"]
+        controller["Gateway controller<br/>127.0.0.1:9180, read-only"]
+        portal["Consent Portal<br/>127.0.0.1:5173"]
+        thunderid["ThunderID<br/>127.0.0.1:8090"]
+        audit["Audit service<br/>127.0.0.1:3001"]
+        subgraph internal["No host port"]
+            oe["Orchestration Engine"]
+            ce["Consent Engine"]
+            pdp["Policy Decision Point"]
+            pg[("PostgreSQL")]
+        end
+    end
+
+    providers["Data providers<br/>Identity Registry,<br/>Civil Registry"]
+
+    passport -.->|"POST /oauth2/token"| gateway
+    passport -->|"POST /public/graphql"| gateway
+    browser -->|"GET, PUT<br/>/api/v1/consents"| gateway
+    browser -->|"opens"| portal
+    browser -.->|"signs in"| thunderid
+    gateway -->|"gets its routes"| controller
+    gateway -.->|"POST /oauth2/token,<br/>signing keys"| thunderid
+    gateway -->|"POST /public/graphql"| oe
+    oe -->|"field decisions"| pdp
+    oe -->|"consent check"| ce
+    gateway -->|"GET, PUT<br/>/api/v1/consents"| ce
+    oe -.->|"audit records"| audit
+    oe -->|"sub-queries"| providers
+    pdp --> pg
+    ce --> pg
+    audit --> pg
+    pg ~~~ providers
+
+    classDef accent fill:#0f172a,color:#ffffff,stroke:#64748b,stroke-width:2px
+    classDef exchange stroke:#2563eb,stroke-width:2px
+    class gateway,controller accent
+    class oe,ce,pdp,portal exchange
+```
 
 ---
 
@@ -879,7 +925,7 @@ Layer 4: Data Source (authentication, authorization)
 ```
 Ingress Controller (NGINX/Traefik)
     ↓
-APISIX API Gateway (Deployment + Service)
+API Gateway: controller and runtime (WSO2's Helm chart)
     ↓
 Orchestration Engine (Deployment + Service)
     ├─ Consent Engine (Deployment + Service)
@@ -888,7 +934,6 @@ Orchestration Engine (Deployment + Service)
 
 Supporting:
 - PostgreSQL (StatefulSet + PVC)
-- etcd (StatefulSet + PVC)
 - ThunderID (StatefulSet + PVC)
 ```
 
@@ -940,14 +985,13 @@ Data stores (persistent volumes)
 ### Horizontal Scaling
 
 **Stateless Services** (can be scaled infinitely):
-- API Gateway (APISIX)
+- API Gateway runtime (rate-limit counters shared in Redis)
 - Orchestration Engine
 - Consent Engine
 - Policy Decision Point
 
 **Stateful Services** (require coordination):
 - PostgreSQL (primary + read replicas)
-- etcd (cluster mode)
 
 ### Performance Optimizations
 
